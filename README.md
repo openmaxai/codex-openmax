@@ -95,25 +95,21 @@ running in.
 
 The `access` block in `config.json` (DM policy, DM allowlist, group scope, and per-group
 mode/allowFrom) is the policy the agent actually enforces; cws-core keeps its own copy so the
-workspace settings page can show and edit it. `start` reconciles the two — once at startup,
-then on the same 5-minute tick as the owner re-sync — and the reconcile is **pull-first**: it
-reads the server's policy first and only writes when that read proves writing is safe.
+workspace settings page can show and edit it. At startup, the adapter reads the server's policy
+before sending a report. An empty server policy is seeded with local values. Edits that arrive
+during the initial read are applied on top of the resulting policy.
 
-| Server state | What the reconcile does |
-| --- | --- |
-| no policy row yet | pushes the local block (seeding — there is nothing to overwrite) |
-| changed since the previous round | **the server wins**: the snapshot is adopted into `config.json` *and* the live in-memory config; nothing is pushed |
-| unchanged, but the local block changed | pushes the local block |
-| already in agreement | writes nothing, sends nothing |
-| unreadable (the request failed) | skips the round — it never pushes into an unknown server state |
+After that first read, web edits take effect locally and are reported as a complete policy about
+one second after the first edit in a batch. A single queue sends reports and reconciles every five
+minutes. Pending edits are reported before the adapter can adopt a newer server snapshot. If an edit
+arrives during a report, the adapter sends the latest policy in the next report. Failed reads and
+reports retry with exponential backoff up to five minutes. Message handling continues during retries.
 
-An unconditional periodic push instead of this would erase whatever the server holds and the
-local block does not express — a group allowlist edited in the settings page would come back
-empty minutes later.
+When there are no pending edits, reconcile adopts a changed server snapshot, reports a changed local
+policy if the server is unchanged, or leaves matching policies alone. A restart reads the stored
+server policy again.
 
-**Deliberate tradeoff:** once cws-core holds a policy row, the server is authoritative, so
-hand-editing the `access` block of a *running* agent is overwritten by the next reconcile.
-Restarting does not help — a fresh process has no marker, so it adopts the server's row. The
+The
 adapter has no config-file watcher and cannot tell a fresh human edit from a stale read, so
 making a local edit win is an explicit act:
 
@@ -121,8 +117,7 @@ making a local edit win is an explicit act:
 codex-openmax report-policy
 ```
 
-That is a one-shot force push (local wins) and the only command that writes the policy without
-reading it first. It prints one JSON line (`{"ok":true,"orgs":{…}}`) and exits non-zero if any
+That is a one-shot force push (local wins) that writes the local policy without establishing a server baseline. It prints one JSON line (`{"ok":true,"orgs":{…}}`) and exits non-zero if any
 org failed — or if there was no enabled org to report for, since a run that pushed nothing
 is not a successful push. Reporting is best-effort throughout: a failure is logged and never interrupts
 message handling.

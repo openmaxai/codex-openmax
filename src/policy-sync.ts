@@ -1,35 +1,14 @@
-// Agent access-policy reconcile between the local `access` block and cws-core.
-//
-// THE BUG THIS FIXES: this adapter never reported its access policy. cws-comm's
-// `cws_agent_policies` therefore had no row for the agent, and cws-core's GetFullPolicy
-// synthesizes a default snapshot when the row is missing (dm_policy "owner",
-// group_scope "open", updated_at zero — cws-comm internal/app/agent_policy_service.go
-// GetFullPolicy). So the settings page showed "open to all groups" while the agent
-// locally ran groupPolicy=allowlist with an empty groups{} and refused every group; the
-// group-allowlist editor also stayed unrendered because it only renders for
-// scope=allowlist. Two sources of truth, no reconcile, and the page was the wrong one.
-//
-// WHY PULL-FIRST (GET before any PUT). A periodic unconditional PUT of the local block
-// is the openclaw failure mode: everything the server holds but the local config does
-// not express gets overwritten with the local default on the next tick, so a whitelist
-// edited in the UI is erased minutes later. Every tick here starts with a GET and only
-// PUTs when the read proves it is safe:
-//   - the server has no policy row at all → nothing to erase → seed it (push),
-//   - the server row changed since we last looked → the server is authoritative → adopt,
-//   - the server is unchanged since our marker AND the local block changed → push,
-//   - a failed GET → return. NEVER PUT on an unknown server state.
-//
-// CONSEQUENCE, DELIBERATE: once the server holds a row, the server wins. Editing
-// config.json by hand on a running agent gets overwritten by the next tick. The escape
-// hatch is the explicit `codex-openmax report-policy` command (force push), because this
-// adapter has no config file watcher and cannot tell a human edit from a stale read.
-//
-// FAIL-OPEN: nothing here throws. Policy reporting is a projection of local state onto a
-// dashboard; a reporting failure must never break message handling or the config-event
-// path (config-events.ts rethrows genuine errors to get an SDK replay — a report error
-// leaking into that path would spin the replay loop).
+// The first successful policy read establishes the baseline. A fresh process adopts a
+// stored server policy, or seeds from local config when the server has no row.
+// Web edits arrive as events and GET /policy keeps returning the last reported values
+// until the agent sends PUT /reported-policy. Buffer validated edits until the baseline
+// arrives, then apply them and report the complete policy. Reports, retries and periodic
+// reconciliation share one queue per org so a GET cannot undo a still-pending edit.
+// Periodic reconciliation pulls when the policy is clean and pushes when edits are pending.
+// The explicit report-policy command can still force a one-shot PUT of the local file.
 import type { ConfigProvider, Logger } from "./runtime-config.js";
 import type { OrgConfig, OrgAccess } from "./config.js";
+import type { ApplyAccessChange } from "./config-events.js";
 import type { HttpForOrg } from "./owner-sync.js";
 import { everyMs } from "./scheduler.js";
 // The gate's own enums, not a local copy: decideInbound branches on these exact strings, so
@@ -291,12 +270,12 @@ export function accessFingerprint(access: OrgAccess = {}): string {
 	return JSON.stringify(buildReportedPolicy(access));
 }
 
-/** What the last completed reconcile saw, per org. See makeReconcilePolicy for why it lives in memory. */
+/** Per-process baseline. A fresh process reads the server even when local config is stale. */
 interface PolicyMarker {
 	/** accessFingerprint of the local block at that point. */
 	fp: string;
-	/** The snapshot's `updated_at` normalised to a comparable number; 0 when no row existed. */
-	serverUpdatedAt: number;
+	/** Normalized updated_at, or undefined until an accepted report is read back. */
+	serverUpdatedAt: number | undefined;
 }
 
 function errStatus(err: unknown): number {
@@ -347,165 +326,251 @@ function withoutGroup(body: ReportedPolicy, conversationId: string): ReportedPol
 }
 
 export interface ReconcileOptions {
-	/**
-	 * Skip the read-and-decide and push the local block (the `report-policy` command).
-	 * This is the ONLY place a bare PUT is legal, and only because a human asked for
-	 * "local wins" explicitly. Never set it on a timer.
-	 */
+	/** Push the local block directly, as requested by the one-shot report-policy command. */
 	force?: boolean;
 }
 
-/**
- * Build the per-org policy reconcile bound to `http` + `provider`, shaped like
- * owner-sync's makeSyncSelf (same fail-open discipline, same in-place orgConfig write).
- *
- * The marker is per-factory IN-MEMORY state, not persisted. That is a safety choice, not
- * laziness: with no marker, a server row that exists always counts as "changed since we
- * last looked", so a fresh process ADOPTS the server before it can ever push. Persisting
- * the marker would let a restart decide the local block is newer and push a possibly
- * stale config over live server state — the erasure this module exists to prevent. The
- * cost is one extra adopt-shaped no-op per process start.
- */
-export function makeReconcilePolicy(
-	http: HttpPolicy,
-	provider: ConfigProvider,
-	log: Logger,
-): (orgConfig: OrgConfig, opts?: ReconcileOptions) => Promise<ReconcileOutcome> {
-	const markers = new Map<string, PolicyMarker>();
-	// Once-guard for a cws-core without the reported-policy endpoint (mirrors the SDK
-	// metrics reporter's runtime-metrics 404 guard): warn once, then stay quiet instead
-	// of logging on every tick forever.
+interface OrgPolicySync {
+	tail: Promise<unknown>;
+	marker?: PolicyMarker;
+	bufferedEdits: ApplyAccessChange[];
+	revision: number;
+	reportedRevision: number;
+	retryDelay: number;
+	reportAfter: number;
+	timer?: ReturnType<typeof setTimeout>;
+}
+
+const EDIT_BATCH_MS = 1_000;
+export const ORG_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+
+export function makeReconcilePolicy(http: HttpPolicy, provider: ConfigProvider, log: Logger) {
+	const orgs = new Map<string, OrgPolicySync>();
+	let stopped = false;
 	let endpointMissingWarned = false;
 
-	const policyPath = (selfMemberId: string) => http.apiPath(`/agents/${encodeURIComponent(selfMemberId)}/policy`);
-	const reportPath = (selfMemberId: string) => http.apiPath(`/agents/${encodeURIComponent(selfMemberId)}/reported-policy`);
+	const policyPath = (memberId: string) => http.apiPath(`/agents/${encodeURIComponent(memberId)}/policy`);
+	const reportPath = (memberId: string) => http.apiPath(`/agents/${encodeURIComponent(memberId)}/reported-policy`);
 
-	/** `ok` is the outcome reported on success — "seeded" and "pushed" differ only in why
-	 * we are writing, and keeping them apart is what makes the seed path observable. */
-	const push = async (
-		orgConfig: OrgConfig,
-		selfMemberId: string,
-		serverUpdatedAt: number,
-		why: string,
-		ok: Extract<ReconcileOutcome, "seeded" | "pushed">,
-	): Promise<ReconcileOutcome> => {
-		const orgId = orgConfig.org_id;
-		const access = orgConfig.access || {};
-		const body = buildReportedPolicy(access);
-		const localGroups = Object.keys(access.groups || {}).length;
-		const remember = () => markers.set(orgId, { fp: accessFingerprint(access), serverUpdatedAt });
-		try {
-			await http.putForOrg(orgId, reportPath(selfMemberId), body);
-			remember();
-			log.info?.(
-				`[${orgId}] policy reported (${why}): dm=${body.dm_policy}/${body.dm_allowlist.length} scope=${body.group_scope} groups=${body.groups.length}/${localGroups}`,
-			);
-			return ok;
-		} catch (err) {
-			const rejected = findRejectedGroupId(err, body);
-			if (rejected) {
-				// A group we reported is not ours to report any more (agent removed from the
-				// conversation). Drop just that one and retry once — the rest of the snapshot
-				// must still land, and the next tick's adopt will clear it locally too.
-				log.warn?.(`[${orgId}] policy report rejected for group ${rejected}: ${errText(err)} — retrying without it`);
-				try {
-					await http.putForOrg(orgId, reportPath(selfMemberId), withoutGroup(body, rejected));
-					remember();
-					log.info?.(`[${orgId}] policy reported (${why}) without group ${rejected}`);
-					return ok;
-				} catch (retryErr) {
-					log.warn?.(`[${orgId}] policy report retry failed: ${errText(retryErr)}`);
-					return "push-failed";
-				}
-			}
-			if (errStatus(err) === 404) {
-				if (!endpointMissingWarned) {
-					endpointMissingWarned = true;
-					log.warn?.(`[${orgId}] policy report endpoint not available on this cws-core (404) — policy will not be reported`);
-				}
-				return "push-failed";
-			}
-			log.warn?.(`[${orgId}] policy report failed: ${errText(err)}`);
-			return "push-failed";
+	function orgState(orgId: string): OrgPolicySync {
+		let sync = orgs.get(orgId);
+		if (!sync) {
+			sync = {
+				tail: Promise.resolve(),
+				bufferedEdits: [],
+				revision: 0,
+				reportedRevision: 0,
+				retryDelay: EDIT_BATCH_MS,
+				reportAfter: 0,
+			};
+			orgs.set(orgId, sync);
 		}
-	};
+		return sync;
+	}
 
-	return async function reconcilePolicy(orgConfig: OrgConfig, opts: ReconcileOptions = {}): Promise<ReconcileOutcome> {
-		const orgId = orgConfig.org_id;
-		const selfMemberId = orgConfig.self?.member_id;
-		// (1) No self member id yet (token exchange write-back pending) — nothing to report as.
-		if (!selfMemberId) return "skipped:no-member-id";
-		// (2) Capability probe: an older SDK client has no putForOrg. Degrade, don't crash.
-		if (typeof http.putForOrg !== "function" || typeof http.getForOrg !== "function") {
-			if (!endpointMissingWarned) {
-				endpointMissingWarned = true;
-				log.warn?.(`[${orgId}] policy reconcile unavailable: http client has no getForOrg/putForOrg`);
-			}
-			return "skipped:unsupported-http";
+	function setAccess(org: OrgConfig, access: OrgAccess): void {
+		provider.updateConfig((cfg) => {
+			const saved = cfg.orgs[org.org_id];
+			if (saved) saved.access = access;
+		});
+		org.access = access;
+	}
+
+	function schedule(org: OrgConfig, sync: OrgPolicySync, delay: number, editsOnly: boolean): void {
+		if (stopped) return;
+		const reportAfter = Date.now() + delay;
+		if (sync.timer && sync.reportAfter <= reportAfter) return;
+		clearTimeout(sync.timer);
+		sync.reportAfter = reportAfter;
+		sync.timer = setTimeout(() => {
+			sync.timer = undefined;
+			void enqueue(org, sync, {}, editsOnly);
+		}, delay);
+		sync.timer.unref?.();
+	}
+
+	function scheduleRetry(org: OrgConfig, sync: OrgPolicySync): void {
+		schedule(org, sync, sync.retryDelay, false);
+		sync.retryDelay = Math.min(sync.retryDelay * 2, ORG_SYNC_INTERVAL_MS);
+	}
+
+	function applyAccessChange(org: OrgConfig, change: ApplyAccessChange): void {
+		if (stopped) return;
+		const sync = orgState(org.org_id);
+		if (sync.marker) {
+			const access = structuredClone(org.access || {});
+			change(access);
+			setAccess(org, access);
+		} else {
+			sync.bufferedEdits.push(change);
 		}
+		sync.revision++;
+		sync.retryDelay = EDIT_BATCH_MS;
+		schedule(org, sync, EDIT_BATCH_MS, true);
+	}
 
-		if (opts.force) return push(orgConfig, selfMemberId, markers.get(orgId)?.serverUpdatedAt ?? 0, "forced", "pushed");
-
-		// (3) Read first. A failed read leaves the server state UNKNOWN, and pushing into an
-		// unknown state is exactly the erasure this module prevents — so: return, never PUT.
-		let snapshot: ServerPolicySnapshot;
+	async function read(orgId: string, memberId: string): Promise<ServerPolicySnapshot | undefined> {
 		try {
-			snapshot = (await http.getForOrg(orgId, policyPath(selfMemberId))) as ServerPolicySnapshot;
+			const snapshot = await http.getForOrg(orgId, policyPath(memberId));
+			if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) throw new Error("invalid policy response");
+			return snapshot as ServerPolicySnapshot;
 		} catch (err) {
 			if (errStatus(err) === 404 && !endpointMissingWarned) {
 				endpointMissingWarned = true;
-				log.warn?.(`[${orgId}] policy endpoint not available on this cws-core (404) — policy will not be reconciled`);
-			} else {
-				log.warn?.(`[${orgId}] policy read failed: ${errText(err)} — skipping this round (no push on an unknown server state)`);
+				log.warn?.(`[${orgId}] policy endpoint unavailable on this cws-core (404)`);
+			} else if (errStatus(err) !== 404) {
+				log.warn?.(`[${orgId}] policy read failed: ${errText(err)}`);
 			}
+			return undefined;
+		}
+	}
+
+	async function report(
+		org: OrgConfig,
+		memberId: string,
+		body: ReportedPolicy,
+		why: string,
+		canRetry: () => boolean,
+	): Promise<ReportedPolicy | undefined> {
+		const orgId = org.org_id;
+		try {
+			await http.putForOrg(orgId, reportPath(memberId), body);
+			log.info?.(`[${orgId}] policy reported (${why}): dm=${body.dm_policy}/${body.dm_allowlist.length} scope=${body.group_scope} groups=${body.groups.length}`);
+			return body;
+		} catch (err) {
+			const rejected = findRejectedGroupId(err, body);
+			if (rejected && canRetry()) {
+				// One inactive group should not prevent the rest of the policy from landing.
+				const filtered = withoutGroup(body, rejected);
+				log.warn?.(`[${orgId}] policy report rejected for group ${rejected}: ${errText(err)} — retrying without it`);
+				try {
+					await http.putForOrg(orgId, reportPath(memberId), filtered);
+					log.info?.(`[${orgId}] policy reported (${why}) without group ${rejected}`);
+					return filtered;
+				} catch (retryErr) {
+					log.warn?.(`[${orgId}] policy report retry failed: ${errText(retryErr)}`);
+					return undefined;
+				}
+			}
+			if (errStatus(err) !== 404 || !endpointMissingWarned) {
+				if (errStatus(err) === 404) endpointMissingWarned = true;
+				log.warn?.(`[${orgId}] policy report failed: ${errText(err)}`);
+			}
+			return undefined;
+		}
+	}
+
+	async function push(org: OrgConfig, sync: OrgPolicySync, memberId: string, outcome: "seeded" | "pushed"): Promise<ReconcileOutcome> {
+		const revision = sync.revision;
+		const body = buildReportedPolicy(org.access);
+		const accepted = await report(org, memberId, body, outcome, () => !stopped && revision === sync.revision);
+		if (stopped) return "noop";
+		if (!accepted) {
+			// A later edit already has its own scheduled flush.
+			if (revision === sync.revision) scheduleRetry(org, sync);
+			return "push-failed";
+		}
+
+		const latest = await read(org.org_id, memberId);
+		if (stopped) return "noop";
+		sync.reportedRevision = revision;
+		sync.retryDelay = EDIT_BATCH_MS;
+		sync.marker = {
+			fp: JSON.stringify(accepted),
+			// Let the next clean tick adopt the server's pruned groups after a
+			// successful fallback, as it did before event-driven reporting.
+			serverUpdatedAt: accepted === body && latest ? normalizeUpdatedAt(latest.updated_at) : undefined,
+		};
+		return outcome;
+	}
+
+	function hasServerRow(snapshot: ServerPolicySnapshot): boolean {
+		// cws-core synthesizes an empty default policy with updated_at=0 for a missing
+		// row. Lists on a snapshot with no timestamp still represent existing policy.
+		return normalizeUpdatedAt(snapshot.updated_at) !== 0 ||
+			arr(snapshot.groups).length + arr(snapshot.group_allowlist).length + arr(snapshot.dm_allowlist).length > 0;
+	}
+
+	async function reconcile(org: OrgConfig, sync: OrgPolicySync, opts: ReconcileOptions, editsOnly: boolean): Promise<ReconcileOutcome> {
+		const memberId = org.self?.member_id;
+		if (!memberId) {
+			if (!opts.force) scheduleRetry(org, sync);
+			return "skipped:no-member-id";
+		}
+		if (typeof http.getForOrg !== "function" || typeof http.putForOrg !== "function") {
+			if (!endpointMissingWarned) {
+				endpointMissingWarned = true;
+				log.warn?.(`[${org.org_id}] policy reconcile unavailable: http client has no getForOrg/putForOrg`);
+			}
+			return "skipped:unsupported-http";
+		}
+		if (opts.force) {
+			const accepted = await report(org, memberId, buildReportedPolicy(org.access), "forced", () => true);
+			return accepted ? "pushed" : "push-failed";
+		}
+
+		const pending = () => sync.revision !== sync.reportedRevision;
+		const reportEdits = (): ReconcileOutcome | Promise<ReconcileOutcome> => {
+			if (sync.timer && Date.now() < sync.reportAfter) return "noop";
+			return push(org, sync, memberId, "pushed");
+		};
+		if (sync.marker && pending()) return reportEdits();
+		if (sync.marker && (editsOnly || (sync.timer && Date.now() < sync.reportAfter))) return "noop";
+
+		const snapshot = await read(org.org_id, memberId);
+		if (stopped) return "noop";
+		if (!snapshot) {
+			scheduleRetry(org, sync);
 			return "skipped:get-failed";
 		}
 
-		const serverUpdatedAt = normalizeUpdatedAt(snapshot?.updated_at);
-		// dm_allowlist counts too: a DM-only row is a real row, and mistaking it for "no row"
-		// would authorise a push over it.
-		const serverGroups =
-			arr(snapshot?.groups).length + arr(snapshot?.group_allowlist).length + arr(snapshot?.dm_allowlist).length;
-		const marker = markers.get(orgId);
-
-		// (4) ASSUMPTION (server implementation detail, not a contract guarantee): cws-core
-		// only fills `updated_at` from a real `cws_agent_policies` row (cws-comm's
-		// GetFullPolicy leaves it zero and synthesizes dm_policy=owner / group_scope=open
-		// when the row is absent). So updated_at==0 with nothing in groups/group_allowlist
-		// reads as "no policy row" — the one state where a push cannot erase anything, and
-		// the state this whole module exists to leave behind. If cws-core ever starts
-		// stamping updated_at on synthesized snapshots, this branch stops firing and the
-		// agent simply never seeds; it will not start erasing.
-		if (serverUpdatedAt === 0 && serverGroups === 0) return push(orgConfig, selfMemberId, 0, "seeding: server has no policy row", "seeded");
-
-		// (5) The server row moved since we last looked → the server is authoritative
-		// (someone edited it in the UI) → adopt it locally and do NOT push.
-		if (serverUpdatedAt !== marker?.serverUpdatedAt) {
-			const adopted = adoptServerPolicy(snapshot, orgConfig.access || {});
-			const adoptedFp = accessFingerprint(adopted);
-			if (adoptedFp !== accessFingerprint(orgConfig.access || {})) {
-				// Write to BOTH the persisted record and the SDK's live orgConfig, as an
-				// idempotent assignment (config-events.ts applyBoth discipline: in the normal
-				// wiring these are the same object, so double application must be safe).
-				provider.updateConfig((cfg) => {
-					const org = cfg.orgs[orgId];
-					if (org) org.access = { ...adopted, groups: { ...adopted.groups } };
-				});
-				orgConfig.access = { ...adopted, groups: { ...adopted.groups } };
-				log.info?.(`[${orgId}] policy adopted from server: dm=${adopted.dmPolicy} scope=${adopted.groupPolicy} groups=${Object.keys(adopted.groups || {}).length}`);
+		// An edit can land during a periodic GET. Keep the live policy and report it.
+		if (sync.marker && pending()) return reportEdits();
+		const serverUpdatedAt = normalizeUpdatedAt(snapshot.updated_at);
+		const serverHasRow = hasServerRow(snapshot);
+		if (!sync.marker || (serverHasRow && serverUpdatedAt !== sync.marker.serverUpdatedAt)) {
+			const current = org.access || {};
+			const adopted = serverHasRow ? adoptServerPolicy(snapshot, current) : structuredClone(current);
+			sync.marker = { fp: accessFingerprint(adopted), serverUpdatedAt };
+			for (const change of sync.bufferedEdits) change(adopted);
+			sync.bufferedEdits = [];
+			if (accessFingerprint(adopted) !== accessFingerprint(current)) {
+				setAccess(org, adopted);
+				log.info?.(`[${org.org_id}] policy applied: dm=${adopted.dmPolicy} scope=${adopted.groupPolicy} groups=${Object.keys(adopted.groups || {}).length}`);
 			}
-			markers.set(orgId, { fp: adoptedFp, serverUpdatedAt });
-			return "adopted";
+			if (pending()) return reportEdits();
+			if (serverHasRow) {
+				sync.retryDelay = EDIT_BATCH_MS;
+				return "adopted";
+			}
 		}
 
-		// (6) Server unchanged since our marker, local block changed → ours is the new
-		// intent → push it.
-		const localFp = accessFingerprint(orgConfig.access || {});
-		if (localFp !== marker.fp) return push(orgConfig, selfMemberId, serverUpdatedAt, "local policy changed", "pushed");
-
-		// (7) Agreed. No write, no request — a steady state must not touch the disk.
+		if (!serverHasRow) return push(org, sync, memberId, "seeded");
+		if (accessFingerprint(org.access) !== sync.marker.fp) return push(org, sync, memberId, "pushed");
+		sync.retryDelay = EDIT_BATCH_MS;
 		return "noop";
-	};
+	}
+
+	function enqueue(org: OrgConfig, sync: OrgPolicySync, opts: ReconcileOptions, editsOnly: boolean): Promise<ReconcileOutcome> {
+		const run = sync.tail.then<ReconcileOutcome>(() => stopped ? "noop" : reconcile(org, sync, opts, editsOnly))
+			.catch((err): ReconcileOutcome => {
+				log.warn?.(`[${org.org_id}] policy sync failed: ${errText(err)}`);
+				return "push-failed";
+			});
+		sync.tail = run;
+		return run;
+	}
+
+	function reconcilePolicy(org: OrgConfig, opts: ReconcileOptions = {}): Promise<ReconcileOutcome> {
+		return enqueue(org, orgState(org.org_id), opts, false);
+	}
+
+	function stop(): void {
+		stopped = true;
+		for (const sync of orgs.values()) clearTimeout(sync.timer);
+	}
+
+	return Object.assign(reconcilePolicy, { applyAccessChange, stop });
 }
 
 /**

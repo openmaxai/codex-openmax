@@ -17,6 +17,8 @@
 //     → sdk.send(endpoint, content, {orgId, replyTo}) — endpoint/orgId come from a
 //       conversationId → {endpoint, orgId} registry populated by inbound deliveries
 //       (last-seen endpoint wins: it encodes reply/thread/parent routing).
+import { parseEndpoint } from "@openmaxai/openmax-agent-sdk";
+import { createOutboundMentions, type Mention } from "./outbound-mentions.js";
 import { WAKE_SCHEMA, type SendRequest, type WakeRequest, type WakeResponse } from "../types.js";
 import type { CwsBridge } from "./cws-bridge.js";
 
@@ -24,7 +26,7 @@ import type { CwsBridge } from "./cws-bridge.js";
 export interface SdkAgentBridge {
 	start(): Promise<void>;
 	stop(): Promise<void>;
-	send(endpoint: string, content: string, opts?: { orgId?: string; replyTo?: string }): Promise<unknown>;
+	send(endpoint: string, content: string, opts?: { orgId?: string; replyTo?: string; mentions?: Mention[] }): Promise<unknown>;
 }
 
 /** The subset of the SDK's normalized InboundMessage this adapter reads (inbound-message.schema.json). */
@@ -66,7 +68,14 @@ export function toWakeRequest(msg: SdkInboundMessage): WakeRequest {
  * deliver function and must return the constructed SDK bridge (in production:
  * `new CwsAgentBridge({ ..., providers: { inbound: { deliver }, ... } })`).
  */
-export function createSdkCwsBridge(makeBridge: (deliver: SdkInboundDeliver) => SdkAgentBridge): CwsBridge {
+export function createSdkCwsBridge(
+	makeBridge: (deliver: SdkInboundDeliver) => SdkAgentBridge,
+	http?: { apiPath(path: string): string; getForOrg(orgId: string, path: string): Promise<unknown> },
+): CwsBridge {
+	const resolveMentions = http && createOutboundMentions((path, orgId) => {
+		if (!orgId) throw new Error("Missing conversation organization");
+		return http.getForOrg(orgId, http.apiPath(path));
+	});
 	let handler: ((wake: WakeRequest) => Promise<WakeResponse>) | null = null;
 	// conversationId → outbound routing, refreshed on every inbound delivery.
 	const routes = new Map<string, { endpoint: string; orgId: string }>();
@@ -103,7 +112,19 @@ export function createSdkCwsBridge(makeBridge: (deliver: SdkInboundDeliver) => S
 			// endpoint key, and guessing one could deliver into the wrong thread. Fail typed.
 			if (!route) return { ok: false };
 			try {
-				const result = await sdk.send(route.endpoint, req.content, { orgId: route.orgId, replyTo: req.replyTo });
+				let text = req.content;
+				let mentions: Mention[] = [];
+				if (resolveMentions && text.includes("@")) {
+					const endpoint = parseEndpoint(route.endpoint);
+					({ text, mentions } = await resolveMentions(
+						text, endpoint.threadConversationId || endpoint.conversationId, route.orgId,
+					));
+				}
+				const result = await sdk.send(route.endpoint, text, {
+					orgId: route.orgId,
+					replyTo: req.replyTo,
+					...(mentions.length ? { mentions } : {}),
+				});
 				const messageId =
 					typeof result === "object" && result !== null && typeof (result as { messageId?: unknown }).messageId === "string"
 						? (result as { messageId: string }).messageId
