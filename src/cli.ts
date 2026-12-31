@@ -9,8 +9,8 @@
 //           graceful SIGINT/SIGTERM.
 //   report-policy — one-shot: force-push the local access block to cws-core. The escape
 //           hatch for "I edited config.json by hand and want the server to match": the
-//           periodic reconcile is pull-first (the server wins once it holds a row) and
-//           this adapter has no config file watcher, so overriding is an explicit act.
+//           adapter has no config file watcher, so overriding the server's stored
+//           policy is an explicit act.
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import { buildConfig, writeConfigFile, type FetchLike, type OnboardInput } from "./onboarding.js";
@@ -19,12 +19,8 @@ import { buildConfigProvider, type ConfigProvider, type Logger } from "./runtime
 import { makeSyncSelf } from "./owner-sync.js";
 import { handleConfigEvent } from "./config-events.js";
 import { everyMs } from "./scheduler.js";
-import { makeReconcilePolicy, startPeriodicOrgSync, type HttpPolicy } from "./policy-sync.js";
+import { makeReconcilePolicy, ORG_SYNC_INTERVAL_MS, startPeriodicOrgSync, type HttpPolicy } from "./policy-sync.js";
 import { resolveVersionCheckSchedule, makeVersionCheck } from "./version-check.js";
-
-// Owner re-sync cadence for long-lived connections (the SDK only hydrates self at
-// connect time). 5 min mirrors the zylos OWNER_SYNC_INTERVAL_MS.
-const OWNER_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 
 function usage(): never {
 	console.error(`usage:
@@ -145,7 +141,7 @@ async function cmdStart(): Promise<void> {
 	// SDK's connect-time self-name barrier AND the periodic owner re-sync below.
 	const syncSelf = makeSyncSelf(http, provider, logger);
 	// reconcilePolicy keeps the local access block and cws-core's agent-policy row in
-	// agreement. Pull-first by construction — see policy-sync.ts.
+	// agreement and reports web edits against an initialized policy baseline.
 	const reconcilePolicy = makeReconcilePolicy(http, provider, logger);
 	const bridge = createSdkCwsBridge(
 		(deliver) =>
@@ -164,9 +160,14 @@ async function cmdStart(): Promise<void> {
 					syncSelf,
 					// The SDK reads this at the hydration barrier; org_id-keyed enabled-org view.
 					loadConfig: () => ({ orgs: Object.fromEntries(provider.enabledOrgs().map((o) => [o.org_id, o])) }),
-					// agent.config.* → apply to access + persist. Let it throw so the SDK retries.
+					// Validate web edits and give them to the policy queue. Let validation
+					// errors that throw reach the SDK so it can retry the event.
 					onConfigEvent: async (orgConfig: any, evt: any) =>
-						handleConfigEvent(provider, orgConfig, { event: evt.event, data: evt.data }, { log: logger, resyncOwner: syncSelf }),
+						handleConfigEvent(provider, orgConfig, { event: evt.event, data: evt.data }, {
+							log: logger,
+							resyncOwner: syncSelf,
+							applyAccessChange: reconcilePolicy.applyAccessChange,
+						}),
 					// Owner auto-bind fallback (core had none) / owner name hint → persist.
 					onOwnerBind: (orgId: string, memberId: string, displayName: string) => provider.setOwner(orgId, memberId, displayName || ""),
 					onOwnerNameHint: (orgId: string, name: string) => {
@@ -212,11 +213,9 @@ async function cmdStart(): Promise<void> {
 	// Periodic timers (disposed in stop()). All background work swallows rejections (everyMs).
 	const disposers: Array<() => void> = [];
 	// (1) Owner re-sync + policy reconcile — cover long-lived connections the connect-time
-	// barrier can't. The policy half MUST stay the GET-first reconcile: an unconditional PUT
-	// on a timer is the openclaw index.ts:916 bug, which erases whatever the server holds and
-	// the local config does not express.
+	// barrier can't. The policy tick uses the same queue as event reports and retries.
 	disposers.push(
-		startPeriodicOrgSync(OWNER_SYNC_INTERVAL_MS, {
+		startPeriodicOrgSync(ORG_SYNC_INTERVAL_MS, {
 			enabledOrgs: () => provider.enabledOrgs(),
 			syncSelf,
 			reconcilePolicy,
@@ -234,6 +233,7 @@ async function cmdStart(): Promise<void> {
 	const stop = async () => {
 		log("[codex-openmax] stopping…");
 		for (const dispose of disposers) dispose();
+		reconcilePolicy.stop();
 		await handle.stop();
 		process.exit(0);
 	};
@@ -242,9 +242,8 @@ async function cmdStart(): Promise<void> {
 }
 
 /**
- * One-shot force push of the local access block. Deliberately the ONLY bare PUT in the
- * adapter: the periodic reconcile reads before it writes and lets the server win once a
- * policy row exists, so making the local config authoritative has to be a human action.
+ * One-shot force push of the local access block on explicit operator request.
+ * The running adapter uses the policy baseline and its live event queue.
  */
 async function cmdReportPolicy(): Promise<void> {
 	let config: AppConfig;

@@ -5,12 +5,13 @@
 // The fake http throws on any path it does not recognise (same discipline as
 // test/owner-sync.test.ts's fake): a reconcile that hits the wrong endpoint must fail
 // the test rather than look like a successful no-op.
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { writeFileSync, rmSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, type OrgAccess, type OrgConfig } from "../src/config.js";
 import { buildConfigProvider } from "../src/runtime-config.js";
+import { handleConfigEvent } from "../src/config-events.js";
 import {
 	buildReportedPolicy,
 	adoptServerPolicy,
@@ -64,12 +65,12 @@ function baseConfig(access: OrgAccess) {
 	};
 }
 
-let currentPath = "";
+const configDirs: string[] = [];
 function setup(access: OrgAccess = DEFAULT_ACCESS) {
 	const dir = mkdtempSync(join(tmpdir(), "codex-policysync-"));
 	const p = join(dir, "config.json");
 	writeFileSync(p, JSON.stringify(baseConfig(access)));
-	currentPath = p;
+	configDirs.push(dir);
 	const cfg = loadConfig(p);
 	const provider = buildConfigProvider(cfg, p, quietLog);
 	// Count every write path so a "steady state" case can prove zero persists
@@ -88,8 +89,8 @@ function setup(access: OrgAccess = DEFAULT_ACCESS) {
 	return { p, provider, writes, org: provider.enabledOrgs()[0], reloadedOrg: (): OrgConfig => loadConfig(p).orgs[0] };
 }
 afterEach(() => {
-	if (currentPath) rmSync(currentPath, { force: true });
-	currentPath = "";
+	for (const dir of configDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+	vi.useRealTimers();
 });
 
 const POLICY_PATH = "/api/v1/agents/m_self/policy";
@@ -321,7 +322,7 @@ describe("makeReconcilePolicy — 播种", () => {
 		const { http, gets, puts } = fakeHttp({ get: () => ({ dm_policy: "owner", group_scope: "open", groups: [], group_allowlist: [] }) });
 		const outcome = await makeReconcilePolicy(http, provider, quietLog)(org);
 		expect(outcome).toBe("seeded");
-		expect(gets).toEqual([POLICY_PATH]); // 读在写之前
+		expect(gets).toEqual([POLICY_PATH, POLICY_PATH]); // 先读基线，成功写入后读回时间戳
 		expect(puts).toEqual([
 			{
 				path: REPORT_PATH,
@@ -503,4 +504,329 @@ describe("startPeriodicOrgSync — 接线本身要有守卫", () => {
 		dispose();
 		expect(disposed).toBe(true);
 	});
+});
+
+const storedPolicy: ReportedPolicy = {
+	dm_policy: "owner",
+	dm_allowlist: ["old-dm-member"],
+	group_scope: "allowlist",
+	group_allowlist: ["retained-group"],
+	groups: [{ conversation_id: "retained-group", mode: "smart", allow_from: ["group-member"] }],
+};
+
+// Web requests send events only. Only an accepted report changes the snapshot
+// returned by GET, even when an event already changed the agent's live config.
+function fakePolicyServer(initial?: ReportedPolicy) {
+	let stored: ServerPolicySnapshot = initial
+		? { ...structuredClone(initial), updated_at: 100 }
+		: { dm_policy: "owner", group_scope: "open", updated_at: 0 };
+	const server = {
+		requests: [] as string[],
+		reports: [] as ReportedPolicy[],
+		attempts: [] as ReportedPolicy[],
+		beforeRead: async () => {},
+		beforeReport: async () => {},
+		http: {
+			apiPath: (path: string) => `/api/v1${path}`,
+			async getForOrg(orgId: string, path: string) {
+				expect([orgId, path]).toEqual(["org_1", POLICY_PATH]);
+				server.requests.push("GET");
+				await server.beforeRead();
+				return structuredClone(stored);
+			},
+			async putForOrg(orgId: string, path: string, body: unknown) {
+				expect([orgId, path]).toEqual(["org_1", REPORT_PATH]);
+				server.requests.push("PUT");
+				const payload = structuredClone(body) as ReportedPolicy;
+				server.attempts.push(payload);
+				await server.beforeReport();
+				server.reports.push(payload);
+				stored = { ...payload, updated_at: Number(stored.updated_at) + 1 };
+				return {};
+			},
+		} satisfies HttpPolicy,
+		read: () => server.http.getForOrg("org_1", POLICY_PATH),
+	};
+	return server;
+}
+
+function startPolicySync(server: ReturnType<typeof fakePolicyServer>, { provider, org }: ReturnType<typeof setup>) {
+	const reconcile = makeReconcilePolicy(server.http, provider, quietLog);
+	const edit = (field: string, data: Record<string, unknown>) =>
+		handleConfigEvent(provider, org, { event: `agent.config.${field}_changed`, data }, {
+			log: quietLog,
+			applyAccessChange: reconcile.applyAccessChange,
+		});
+	return { reconcile: () => reconcile(org), edit, stop: reconcile.stop };
+}
+
+function deferred() {
+	let resolve!: () => void;
+	const pending = new Promise<void>((done) => { resolve = done; });
+	return { pending, resolve };
+}
+
+describe("reporting policy edits", () => {
+	it("reports the first edit after seeding, before the first periodic tick, and remembers the read-back timestamp", async () => {
+		vi.useFakeTimers();
+		const server = fakePolicyServer();
+		const setupResult = setup();
+		const sync = startPolicySync(server, setupResult);
+		expect(await sync.reconcile()).toBe("seeded");
+		await sync.edit("dm_policy", { policy: "open" });
+		expect(setupResult.org.access.dmPolicy).toBe("open");
+		expect((await server.read()).dm_policy).toBe("owner");
+		expect(await sync.reconcile()).toBe("noop"); // tick cannot pull while batching
+		server.requests.length = 0;
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(server.requests).toEqual(["PUT", "GET"]);
+		expect(server.reports).toHaveLength(2); // seed, then exactly one web edit
+		expect(await server.read()).toMatchObject({ dm_policy: "open", updated_at: 2 });
+		expect(await sync.reconcile()).toBe("noop");
+		expect(server.reports).toHaveLength(2);
+	});
+
+	it("keeps edits received immediately at startup and applies both fields of one web save in one report", async () => {
+		vi.useFakeTimers();
+		const server = fakePolicyServer(storedPolicy);
+		const setupResult = setup();
+		const sync = startPolicySync(server, setupResult);
+		const firstRead = deferred();
+		server.beforeRead = () => firstRead.pending;
+		const bootstrap = sync.reconcile();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(server.requests).toEqual(["GET"]);
+		await sync.edit("dm_policy", { policy: "open" });
+		await vi.advanceTimersByTimeAsync(500);
+		await sync.edit("group_scope", { scope: "open" });
+		expect(server.attempts).toEqual([]);
+		firstRead.resolve();
+		await bootstrap;
+		await vi.advanceTimersByTimeAsync(500);
+		const expected = { ...storedPolicy, dm_policy: "open", group_scope: "open" };
+		expect(server.reports).toEqual([expected]);
+		expect(await server.read()).toMatchObject(expected);
+		expect(setupResult.reloadedOrg().access).toMatchObject({ dmPolicy: "open", groupPolicy: "open" });
+	});
+
+	it("retries the first read and preserves the server group allowlist and per-group policy when only DM changes", async () => {
+		vi.useFakeTimers();
+		const server = fakePolicyServer(storedPolicy);
+		const sync = startPolicySync(server, setup());
+		let reads = 0;
+		server.beforeRead = async () => { if (++reads < 3) throw httpError(503, "policy temporarily unavailable"); };
+
+		await sync.edit("dm_policy", { policy: "open" });
+		expect(await sync.reconcile()).toBe("skipped:get-failed");
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(server.requests).toEqual(["GET", "GET"]);
+		expect(server.attempts).toEqual([]);
+		await vi.advanceTimersByTimeAsync(2_000);
+		const expected = { ...storedPolicy, dm_policy: "open" };
+		expect(server.reports).toEqual([expected]);
+		expect(await server.read()).toMatchObject(expected);
+	});
+
+	it("reports two edits seconds apart and adopts the last confirmed value after restart", async () => {
+		vi.useFakeTimers();
+		const server = fakePolicyServer(storedPolicy);
+		const first = startPolicySync(server, setup());
+		await first.reconcile();
+		await first.edit("dm_policy", { policy: "open" });
+		await vi.advanceTimersByTimeAsync(3_000);
+		expect(await server.read()).toMatchObject({ dm_policy: "open" });
+		await first.edit("dm_policy", { policy: "allowlist" });
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(server.reports.map((p) => p.dm_policy)).toEqual(["open", "allowlist"]);
+		expect(await server.read()).toMatchObject({ dm_policy: "allowlist" });
+		first.stop();
+
+		const restarted = setup(); // stale config file makes server adoption observable
+		const second = startPolicySync(server, restarted);
+		expect(await second.reconcile()).toBe("adopted");
+		expect(restarted.reloadedOrg().access.dmPolicy).toBe("allowlist");
+		expect(server.reports).toHaveLength(2);
+	});
+
+	it("retries a failed report without reading stale server policy over a pending edit", async () => {
+		vi.useFakeTimers();
+		const server = fakePolicyServer(storedPolicy);
+		const setupResult = setup();
+		const sync = startPolicySync(server, setupResult);
+		await sync.reconcile();
+		server.beforeReport = async () => {
+			if (server.attempts.length === 1) throw httpError(503, "reported policy temporarily unavailable");
+		};
+		await sync.edit("dm_policy", { policy: "open" });
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(server.attempts).toHaveLength(1);
+		expect(await server.read()).toMatchObject({ dm_policy: "owner" });
+		const requestsBeforeRetry = [...server.requests];
+		await sync.reconcile();
+		expect(server.requests).toEqual(requestsBeforeRetry);
+		expect(setupResult.org.access.dmPolicy).toBe("open");
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(server.attempts).toHaveLength(2);
+		expect(server.reports).toHaveLength(1);
+		expect(await server.read()).toMatchObject({ ...storedPolicy, dm_policy: "open" });
+	});
+
+	it("reports the web edit that arrives during a reconcile read of a newer server policy", async () => {
+		vi.useFakeTimers();
+		const server = fakePolicyServer(storedPolicy);
+		const config = setup();
+		const sync = startPolicySync(server, config);
+		await sync.reconcile();
+		// Another writer updates the server before the held reconcile read returns.
+		await server.http.putForOrg("org_1", REPORT_PATH, { ...storedPolicy, dm_policy: "allowlist" });
+		const blocked = deferred();
+		server.beforeRead = () => blocked.pending;
+		try {
+			const periodic = sync.reconcile();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(server.requests.at(-1)).toBe("GET");
+			await sync.edit("dm_policy", { policy: "open" });
+			blocked.resolve();
+			await periodic;
+			expect(config.reloadedOrg().access.dmPolicy).toBe("open");
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(server.reports).toHaveLength(2);
+			expect(server.reports[1].dm_policy).toBe("open");
+			expect(await server.read()).toMatchObject({ dm_policy: "open" });
+		} finally {
+			blocked.resolve();
+			sync.stop();
+		}
+	});
+
+	it("backs off to the reconcile interval when reads succeed but seeding keeps failing", async () => {
+		vi.useFakeTimers();
+		const server = fakePolicyServer();
+		const sync = startPolicySync(server, setup());
+		const attempts: number[] = [];
+		server.beforeReport = async () => {
+			attempts.push(Date.now());
+			throw httpError(503, "reported policy unavailable");
+		};
+		try {
+			expect(await sync.reconcile()).toBe("push-failed");
+			for (const gap of [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300]) {
+				const count = attempts.length;
+				await vi.advanceTimersByTimeAsync(gap * 1_000 - 1);
+				expect(attempts).toHaveLength(count);
+				await vi.advanceTimersByTimeAsync(1);
+				expect(attempts).toHaveLength(count + 1);
+				expect(attempts[count] - attempts[count - 1]).toBe(gap * 1_000);
+			}
+		} finally {
+			sync.stop();
+		}
+	});
+
+	it.each([true, false])("reports the latest edit after the in-flight write settles (success=%s)", async (succeeds) => {
+		vi.useFakeTimers();
+		const server = fakePolicyServer(storedPolicy);
+		const setupResult = setup();
+		const sync = startPolicySync(server, setupResult);
+		await sync.reconcile();
+		const first = deferred();
+		server.beforeReport = async () => {
+			if (server.attempts.length > 1) return;
+			await first.pending;
+			if (!succeeds) throw httpError(503, "first report unavailable");
+		};
+		await sync.edit("dm_policy", { policy: "open" });
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(server.attempts).toMatchObject([{ dm_policy: "open", group_scope: "allowlist" }]);
+		await sync.edit("group_scope", { scope: "open" });
+		const pendingTick = sync.reconcile();
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(server.requests).toEqual(["GET", "PUT"]);
+		expect(setupResult.org.access.groupPolicy).toBe("open");
+
+		first.resolve();
+		await pendingTick;
+		await vi.advanceTimersByTimeAsync(1);
+		expect(server.requests).toEqual(succeeds ? ["GET", "PUT", "GET", "PUT", "GET"] : ["GET", "PUT", "PUT", "GET"]);
+		expect(server.attempts).toMatchObject([
+			{ dm_policy: "open", group_scope: "allowlist" },
+			{ dm_policy: "open", group_scope: "open" },
+		]);
+		expect(server.reports).toHaveLength(succeeds ? 2 : 1);
+		expect(await server.read()).toMatchObject({ ...storedPolicy, dm_policy: "open", group_scope: "open" });
+	});
+});
+
+it("reports a web edit through the CLI start command's real SDK callback wiring", async () => {
+	vi.useFakeTimers();
+	const server = fakePolicyServer(storedPolicy);
+	const { p } = setup();
+	vi.stubEnv("CODEX_OPENMAX_CONFIG", p);
+	const argv = process.argv;
+	const signals = ["SIGINT", "SIGTERM"] as const;
+	const previousListeners = signals.map((signal) => process.listeners(signal));
+	vi.spyOn(console, "log").mockImplementation(() => {});
+	vi.doMock("@openmaxai/openmax-agent-sdk", async (importOriginal) => ({
+		...(await importOriginal<typeof import("@openmaxai/openmax-agent-sdk")>()),
+		CwsHttpClient: class {
+			constructor() { return server.http; }
+		},
+		CwsAgentBridge: class {
+			constructor(private options: {
+				orgConfigs: OrgConfig[];
+				callbacks: { onConfigEvent: (org: OrgConfig, event: { event: string; data: Record<string, unknown> }) => Promise<void> };
+			}) {}
+			async start() {
+				await this.options.callbacks.onConfigEvent(this.options.orgConfigs[0], {
+					event: "agent.config.dm_policy_changed",
+					data: { policy: "open" },
+				});
+			}
+			async stop() {}
+		},
+	}));
+	vi.doMock("../src/index.js", () => ({
+		main: async (bridge: { start: () => Promise<void>; stop: () => Promise<void> }) => {
+			await bridge.start();
+			return { port: 0, stop: () => bridge.stop() };
+		},
+	}));
+
+	try {
+		process.argv = [process.execPath, "codex-openmax", "start"];
+		await import("../src/cli.js");
+		await vi.waitFor(() => expect(server.requests).toContain("GET"));
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(server.reports).toEqual([{ ...storedPolicy, dm_policy: "open" }]);
+		expect(await server.read()).toMatchObject({ ...storedPolicy, dm_policy: "open" });
+		expect(loadConfig(p).orgs[0].access.dmPolicy).toBe("open");
+	} finally {
+		for (const [i, signal] of signals.entries()) {
+			for (const listener of process.listeners(signal)) {
+				if (!previousListeners[i].includes(listener)) process.removeListener(signal, listener);
+			}
+		}
+		vi.clearAllTimers();
+		vi.unstubAllEnvs();
+		vi.restoreAllMocks();
+		vi.doUnmock("@openmaxai/openmax-agent-sdk");
+		vi.doUnmock("../src/index.js");
+		process.argv = argv;
+	}
+});
+
+it("the operator's forced report writes local policy without GET or background retry", async () => {
+	vi.useFakeTimers();
+	const { provider, org } = setup({ ...DEFAULT_ACCESS, dmPolicy: "open" });
+	const server = fakePolicyServer(storedPolicy);
+	const reconcile = makeReconcilePolicy(server.http, provider, quietLog);
+	server.beforeReport = async () => { throw httpError(503, "temporarily unavailable"); };
+	expect(await reconcile(org, { force: true })).toBe("push-failed");
+	await vi.advanceTimersByTimeAsync(8_000);
+	expect(server.requests).toEqual(["PUT"]);
+	server.beforeReport = async () => {};
+	expect(await reconcile(org, { force: true })).toBe("pushed");
+	expect(server.requests).toEqual(["PUT", "PUT"]);
+	expect(server.reports).toHaveLength(1);
+	expect(await server.read()).toMatchObject({ dm_policy: "open", group_allowlist: [] });
 });

@@ -2,10 +2,9 @@
 //
 // Ported from zylos-openmax comm-bridge.js handleConfigUpdate (:1110-1282). The SDK
 // classifies each agent.config.* frame, does the "not for us" target check, and hands
-// us { event, data, frame } via callbacks.onConfigEvent — it does NOT persist. This
-// module applies the change to the org's access block (persisted via the provider) AND
-// mutates the passed orgConfig in place so the SDK's live copy takes effect without a
-// restart.
+// us { event, data, frame } via callbacks.onConfigEvent. This module validates
+// each change and hands it to policy-sync for application, persistence and reporting.
+// Without a coordinator, the handler applies directly to the stored and live config.
 //
 // The mutation is written as an idempotent ASSIGNMENT (never an in-place push): the
 // provider's org record and the SDK's orgConfig are the same object in the normal wiring,
@@ -25,10 +24,14 @@ export interface ConfigEvent {
 	data: Record<string, unknown>;
 }
 
+export type ApplyAccessChange = (access: OrgAccess) => void;
+
 export interface ConfigEventDeps {
 	log: Logger;
 	/** Pull-based owner re-sync for owner_changed (typically owner-sync's syncSelf). */
 	resyncOwner?: (orgConfig: OrgConfig) => Promise<unknown>;
+	/** Queue validated edits until the policy baseline is ready, then apply and report. */
+	applyAccessChange?: (orgConfig: OrgConfig, change: ApplyAccessChange) => void;
 }
 
 /**
@@ -44,14 +47,18 @@ export async function handleConfigEvent(provider: ConfigProvider, orgConfig: Org
 
 	// Apply a mutation to BOTH the provider's record (persisted) and the SDK's live copy.
 	// `apply` MUST be idempotent (assignment-only) — see file header.
-	const applyBoth = (apply: (org: OrgConfig) => void): void => {
+	const applyChange = (change: ApplyAccessChange): void => {
+		if (deps.applyAccessChange) {
+			deps.applyAccessChange(orgConfig, change);
+			return;
+		}
+		const apply = (org: OrgConfig) => change((org.access ??= {}));
 		provider.updateConfig((cfg) => {
 			const o = cfg.orgs[orgId];
 			if (o) apply(o);
 		});
 		apply(orgConfig);
 	};
-	const ensureAccess = (o: OrgConfig): OrgAccess => (o.access = o.access || {});
 
 	switch (event) {
 		case "agent.config.dm_policy_changed": {
@@ -60,10 +67,10 @@ export async function handleConfigEvent(provider: ConfigProvider, orgConfig: Org
 				log.warn?.(`[${orgId}] dm_policy_changed: invalid policy "${policy}"`);
 				return;
 			}
-			applyBoth((o) => {
-				ensureAccess(o).dmPolicy = policy;
+			applyChange((access) => {
+				access.dmPolicy = policy;
 			});
-			log.info?.(`[${orgId}] config updated: dmPolicy → ${policy} (by ${data.changed_by || "?"})`);
+			log.info?.(`[${orgId}] config event: dmPolicy → ${policy} (by ${data.changed_by || "?"})`);
 			return;
 		}
 
@@ -78,8 +85,7 @@ export async function handleConfigEvent(provider: ConfigProvider, orgConfig: Org
 				log.warn?.(`[${orgId}] dm_allowlist_changed: unknown action "${action}"`);
 				return;
 			}
-			applyBoth((o) => {
-				const access = ensureAccess(o);
+			applyChange((access) => {
 				const current = access.dmAllowFrom || [];
 				if (action === "add") access.dmAllowFrom = [...new Set([...current, ...memberIds])];
 				else if (action === "remove") {
@@ -87,7 +93,7 @@ export async function handleConfigEvent(provider: ConfigProvider, orgConfig: Org
 					access.dmAllowFrom = current.filter((id) => !remove.has(String(id)));
 				} else access.dmAllowFrom = [...memberIds];
 			});
-			log.info?.(`[${orgId}] config updated: dmAllowFrom ${action} ${memberIds.length} member(s) (by ${data.changed_by || "?"})`);
+			log.info?.(`[${orgId}] config event: dmAllowFrom ${action} ${memberIds.length} member(s) (by ${data.changed_by || "?"})`);
 			return;
 		}
 
@@ -102,8 +108,7 @@ export async function handleConfigEvent(provider: ConfigProvider, orgConfig: Org
 				log.warn?.(`[${orgId}] group_mode_changed: missing conversation_id`);
 				return;
 			}
-			applyBoth((o) => {
-				const access = ensureAccess(o);
+			applyChange((access) => {
 				const groups = (access.groups = access.groups || {});
 				// 'silent' means "don't participate" → drop the entry entirely.
 				if (mode === "silent") delete groups[convId];
@@ -112,7 +117,7 @@ export async function handleConfigEvent(provider: ConfigProvider, orgConfig: Org
 					groups[convId].mode = mode;
 				}
 			});
-			log.info?.(`[${orgId}] config updated: group ${convId} mode → ${mode} (by ${data.changed_by || "?"})`);
+			log.info?.(`[${orgId}] config event: group ${convId} mode → ${mode} (by ${data.changed_by || "?"})`);
 			return;
 		}
 
@@ -127,13 +132,12 @@ export async function handleConfigEvent(provider: ConfigProvider, orgConfig: Org
 				log.warn?.(`[${orgId}] group_allowfrom_changed: allow_from is not an array`);
 				return;
 			}
-			applyBoth((o) => {
-				const access = ensureAccess(o);
+			applyChange((access) => {
 				const groups = (access.groups = access.groups || {});
 				if (!groups[convId]) groups[convId] = { mode: "mention", allowFrom: [...allowFrom] };
 				else groups[convId].allowFrom = [...allowFrom];
 			});
-			log.info?.(`[${orgId}] config updated: group ${convId} allowFrom → ${JSON.stringify(allowFrom)} (by ${data.changed_by || "?"})`);
+			log.info?.(`[${orgId}] config event: group ${convId} allowFrom → ${JSON.stringify(allowFrom)} (by ${data.changed_by || "?"})`);
 			return;
 		}
 
@@ -143,10 +147,10 @@ export async function handleConfigEvent(provider: ConfigProvider, orgConfig: Org
 				log.warn?.(`[${orgId}] group_scope_changed: invalid scope "${scope}"`);
 				return;
 			}
-			applyBoth((o) => {
-				ensureAccess(o).groupPolicy = scope;
+			applyChange((access) => {
+				access.groupPolicy = scope;
 			});
-			log.info?.(`[${orgId}] config updated: groupPolicy → ${scope} (by ${data.changed_by || "?"})`);
+			log.info?.(`[${orgId}] config event: groupPolicy → ${scope} (by ${data.changed_by || "?"})`);
 			return;
 		}
 
@@ -161,8 +165,7 @@ export async function handleConfigEvent(provider: ConfigProvider, orgConfig: Org
 				log.warn?.(`[${orgId}] group_allowlist_changed: unknown action "${action}"`);
 				return;
 			}
-			applyBoth((o) => {
-				const access = ensureAccess(o);
+			applyChange((access) => {
 				const groups = (access.groups = access.groups || {});
 				if (action === "add") {
 					for (const id of convIds) if (!groups[id]) groups[id] = { mode: "mention", allowFrom: ["*"] };
@@ -176,7 +179,7 @@ export async function handleConfigEvent(provider: ConfigProvider, orgConfig: Org
 					access.groups = next;
 				}
 			});
-			log.info?.(`[${orgId}] config updated: group_allowlist ${action} ${convIds.length} conversation(s) (by ${data.changed_by || "?"})`);
+			log.info?.(`[${orgId}] config event: group_allowlist ${action} ${convIds.length} conversation(s) (by ${data.changed_by || "?"})`);
 			return;
 		}
 
